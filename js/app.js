@@ -19,6 +19,8 @@
           if (pPill) pPill.innerHTML = '🎉 滿分訓練家：<strong>' + perfCount + ' 位同學獲得 400 分！</strong>';
           var tBtn = document.getElementById('tab-btn-perfect');
           if (tBtn) tBtn.textContent = '🎉 400分滿分星光榜 (' + perfCount + '人)';
+          var pBanner = document.getElementById('perfect-banner-title');
+          if (pBanner) pBanner.textContent = '🌟 ' + perfCount + ' 位 400 分大滿貫寶可夢訓練家全員在此！';
         }
         if (stats && stats.avgScore) {
           var aPill = document.getElementById('stat-avg-pill');
@@ -878,7 +880,7 @@ const SafeStorage = {
             count: typeof t.count === 'number' ? `${t.count} 人次` : (t.count || '--'),
             hw: t.hw || '--',
             code: t.code || '--',
-            secret: t.secret || '--'
+            secret: t.secret || t.hint || '--'
           }))
         : w11Default;
       if (list.length > 0) {
