@@ -2110,8 +2110,6 @@ const SafeStorage = {
             DATA.top40 = data.homeworkTop40;
           } else if (Array.isArray(data.top40) && data.top40.length > 0) {
             DATA.top40 = data.top40;
-          } else if (Array.isArray(data.combatTop40) && data.combatTop40.length > 0) {
-            DATA.top40 = data.combatTop40;
           }
           if (data.class_top10) DATA.class_top10 = data.class_top10;
           if (data.perfect_students) DATA.perfect_students = data.perfect_students;
