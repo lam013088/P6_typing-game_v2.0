@@ -513,7 +513,7 @@ const SafeStorage = {
       } catch(e) {}
     }
 
-    function saveStudentStats(cls, num, scoreDelta, isKill, mode, bestTime = null, wordCount = 10, weekKey = 'w7_hw1') {
+    function saveStudentStats(cls, num, scoreDelta, isKill, mode, bestTime = null, wordCount = 10, weekKey = 'w7_hw1', extraPayload = null) {
       const key = `p6_score_${cls}_${num}`;
       const stats = getStudentStats(cls, num);
       stats.totalScore += scoreDelta;
@@ -550,8 +550,8 @@ const SafeStorage = {
         }
       }
 
-      // 若為手速賽或關卡結算，發送可靠上傳
-      sendReliableWebhook({
+      // 若為手速賽或關卡結算，發送單一可靠上傳（避免各關卡重複發送 Webhook 導致分數翻倍）
+      const webhookPayload = Object.assign({
         grade: 6,
         cls: cls,
         num: num,
@@ -565,7 +565,8 @@ const SafeStorage = {
         totalScore: stats.totalScore,
         kills: stats.kills,
         timestamp: stats.lastUpdate
-      });
+      }, extraPayload || {});
+      sendReliableWebhook(webhookPayload);
     }
 
     // ==========================================
@@ -6551,6 +6552,7 @@ const SafeStorage = {
     }
 
     function onSiegeGameOver() {
+      if (!siegeRunning) return;
       siegeRunning = false;
       if (siegeAnimId) cancelAnimationFrame(siegeAnimId);
       if (siegeTimeInterval) clearInterval(siegeTimeInterval);
@@ -6561,22 +6563,23 @@ const SafeStorage = {
         decayMult = P6Mode.getScoreDecayMultiplier('siege', currentStudent.cls, currentStudent.num, isTeacherCheck);
       }
       const earned = Math.round(siegeScore * decayMult);
+      siegeScore = 0;
 
       if (currentStudent && earned > 0) {
-        saveStudentStats(currentStudent.cls, currentStudent.num, earned, siegeKills > 0, 'siege');
-        sendReliableWebhook({
-          grade: 6,
-          cls: currentStudent.cls,
-          num: currentStudent.num,
-          scoreDelta: earned,
-          roundScore: earned,
-          gameMode: 'siege',
-          mode: 'siege',
-          kills: siegeKills,
-          level: siegeLevel,
-          survSeconds: siegeSeconds,
-          timestamp: new Date().toISOString()
-        });
+        saveStudentStats(
+          currentStudent.cls,
+          currentStudent.num,
+          earned,
+          siegeKills > 0,
+          'siege',
+          null,
+          siegeKills,
+          'w7_hw1',
+          { kills: siegeKills, level: siegeLevel, survSeconds: siegeSeconds }
+        );
+      }
+      if (typeof P6Mode !== 'undefined' && currentStudent) {
+        P6Mode.incrementDailyStationPlayCount('siege', currentStudent.cls, currentStudent.num);
       }
 
       const overOverlay = document.getElementById('siege-over-overlay');
@@ -6626,6 +6629,8 @@ const SafeStorage = {
     let petScore = 0;
     let petStageIdx = 0;
     let petQuizQueue = []; // ★ 消除高度重複：不重複隨機題庫隊列
+    let petTransitioning = false;
+    let petNextWordTimer = null;
 
     const PET_STAGES = [
       { name: '🥚 寶可夢精靈蛋', img: 'images/pokemon_egg.jpg', reqExp: 30, sound: '🥚' },
@@ -6637,6 +6642,11 @@ const SafeStorage = {
 
     function launchPetMatch() {
       petActive = true;
+      petTransitioning = false;
+      if (petNextWordTimer) {
+        clearTimeout(petNextWordTimer);
+        petNextWordTimer = null;
+      }
       petScore = 0;
       petInputKeys = [];
       petQuizQueue = []; // 每次開局洗牌
@@ -6756,6 +6766,21 @@ const SafeStorage = {
       if (currentGameMode !== 'pet') return;
       if (!petActive || !petCurrentWord) return;
       if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.repeat) {
+        if (e.code === 'Space' || e.key === ' ' || e.keyCode === 32) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
+
+      // 🛡️ 攔截空白鍵，防止誤觸已聚焦之按鈕（如結算按鈕）
+      if (e.code === 'Space' || e.key === ' ' || e.keyCode === 32) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (petTransitioning) return;
 
       let key = '';
       if (e.code && e.code.startsWith('Key') && e.code.length === 4) {
@@ -6772,6 +6797,7 @@ const SafeStorage = {
 
       const neededIdx = petInputKeys.length;
       const targetKeys = petCurrentWord.keys || [];
+      if (targetKeys.length === 0) return;
 
       if (targetKeys[neededIdx] === key) {
         petInputKeys.push(key);
@@ -6793,6 +6819,8 @@ const SafeStorage = {
     }
 
     function onPetFeedSuccess() {
+      if (petTransitioning || !petActive) return;
+      petTransitioning = true;
       const gainedExp = 5 + (petCurrentWord.codes.length * 2);
       petExp += gainedExp;
       petScore += 15;
@@ -6811,11 +6839,22 @@ const SafeStorage = {
         showPassToast(`🎉 恭喜！你的寶可夢夥伴進化為【${PET_STAGES[petStageIdx].name}】！`);
       }
 
-      setTimeout(loadPetNextWord, 600);
+      if (petNextWordTimer) clearTimeout(petNextWordTimer);
+      petNextWordTimer = setTimeout(() => {
+        petNextWordTimer = null;
+        petTransitioning = false;
+        if (petActive) loadPetNextWord();
+      }, 600);
     }
 
     function abortPetMatch() {
+      if (!petActive) return;
       petActive = false;
+      petTransitioning = false;
+      if (petNextWordTimer) {
+        clearTimeout(petNextWordTimer);
+        petNextWordTimer = null;
+      }
       window.removeEventListener('keydown', handlePetKeydown, true);
 
       let decayMult = 1.0;
@@ -6824,16 +6863,20 @@ const SafeStorage = {
         decayMult = P6Mode.getScoreDecayMultiplier('pet', currentStudent.cls, currentStudent.num, isTeacherCheck);
       }
       let finalPetScore = Math.round(petScore * decayMult);
+      petScore = 0;
 
       if (currentStudent && finalPetScore > 0) {
-        saveStudentStats(currentStudent.cls, currentStudent.num, finalPetScore, false, 'pet');
-        sendReliableWebhook({
-          studentClass: currentStudent.cls,
-          studentNum: currentStudent.num,
-          scoreDelta: finalPetScore,
-          mode: 'pet',
-          exp: petExp
-        });
+        saveStudentStats(
+          currentStudent.cls,
+          currentStudent.num,
+          finalPetScore,
+          false,
+          'pet',
+          null,
+          1,
+          'w7_hw1',
+          { exp: petExp }
+        );
       }
       if (typeof P6Mode !== 'undefined' && currentStudent) {
         P6Mode.incrementDailyStationPlayCount('pet', currentStudent.cls, currentStudent.num);
@@ -6851,6 +6894,8 @@ const SafeStorage = {
     let survCurrentWord = null;
     let survInputKeys = [];
     let survWordReadyForSpace = false;
+    let survTransitioning = false;
+    let survNextWordTimer = null;
     let survComboTimer = null;
     let survSeconds = 0;
     let survTimeInterval = null;
@@ -6933,6 +6978,12 @@ const SafeStorage = {
 
     function returnToSurvivalReadyStage() {
       survActive = false;
+      survTransitioning = false;
+      survWordReadyForSpace = false;
+      if (survNextWordTimer) {
+        clearTimeout(survNextWordTimer);
+        survNextWordTimer = null;
+      }
       if (survComboTimer) clearTimeout(survComboTimer);
       if (survTimeInterval) clearInterval(survTimeInterval);
       window.removeEventListener('keydown', handleSurvKeydown, true);
@@ -6949,6 +7000,12 @@ const SafeStorage = {
 
     function abortSurvivalToReady() {
       survActive = false;
+      survTransitioning = false;
+      survWordReadyForSpace = false;
+      if (survNextWordTimer) {
+        clearTimeout(survNextWordTimer);
+        survNextWordTimer = null;
+      }
       if (survComboTimer) clearTimeout(survComboTimer);
       if (survTimeInterval) clearInterval(survTimeInterval);
       returnToSurvivalReadyStage();
@@ -6961,6 +7018,10 @@ const SafeStorage = {
     }
 
     function launchSurvivalMatch() {
+      if (survNextWordTimer) {
+        clearTimeout(survNextWordTimer);
+        survNextWordTimer = null;
+      }
       if (survComboTimer) clearTimeout(survComboTimer);
       if (survTimeInterval) clearInterval(survTimeInterval);
       window.removeEventListener('keydown', handleSurvKeydown, true);
@@ -6981,6 +7042,7 @@ const SafeStorage = {
       survSeconds = 0;
       survInputKeys = [];
       survWordReadyForSpace = false;
+      survTransitioning = false;
 
       updateSurvivalHearts();
       updateSurvivalComboDisplay();
@@ -7113,7 +7175,7 @@ const SafeStorage = {
       while (survWordDeck.length > 0 && checked < survWordDeck.length) {
         const candidate = survWordDeck.pop();
         checked++;
-        if (!candidate || !candidate.char) continue;
+        if (!candidate || !candidate.char || !Array.isArray(candidate.keys) || candidate.keys.length === 0) continue;
         if (survWordHistory.includes(candidate.char) && survWordDeck.length > 10) {
           survWordDeck.unshift(candidate);
           continue;
@@ -7121,7 +7183,9 @@ const SafeStorage = {
         chosen = candidate;
         break;
       }
-      if (!chosen) chosen = survWordDeck.pop() || { char: '道', codes: ['卜', '竹', '尸', '山'], keys: ['Y', 'H', 'S', 'U'] };
+      if (!chosen || !Array.isArray(chosen.keys) || chosen.keys.length === 0) {
+        chosen = { char: '道', codes: ['卜', '竹', '尸', '山'], keys: ['Y', 'H', 'S', 'U'] };
+      }
 
       survWordHistory.push(chosen.char);
       if (survWordHistory.length > 40) survWordHistory.shift();
@@ -7129,6 +7193,7 @@ const SafeStorage = {
       survCurrentWord = chosen;
       survInputKeys = [];
       survWordReadyForSpace = false;
+      survTransitioning = false;
 
       const promptEl = document.getElementById('surv-space-prompt');
       if (promptEl) promptEl.style.display = 'none';
@@ -7158,14 +7223,23 @@ const SafeStorage = {
       container.innerHTML = html;
     }
 
-    // ★ 核心修復：嚴格即時比對按鍵（絕無 I 鍵盲顯作弊）+ 道館打擊音效與暴擊動效
+    // ★ 核心修復：嚴格即時比對按鍵（絕無 I 鍵盲顯作弊）+ 嚴格鎖定單次空白鍵送出（杜絕換題空窗連按/長按刷分）
     function handleSurvKeydown(e) {
       if (currentGameMode !== 'survival') return;
       if (e.ctrlKey || e.altKey || e.metaKey) return;
 
+      const isSpaceKey = (e.code === 'Space' || e.key === ' ' || e.keyCode === 32);
+      if (e.repeat) {
+        if (isSpaceKey) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
+
       const readyStage = document.getElementById('survival-ready-stage');
       if (readyStage && readyStage.style.display !== 'none') {
-        if (e.code === 'Space' || e.key === ' ' || e.keyCode === 32 || e.code === 'Enter' || e.key === 'Enter') {
+        if (isSpaceKey || e.code === 'Enter' || e.key === 'Enter') {
           e.preventDefault();
           e.stopPropagation();
           launchSurvivalMatch();
@@ -7176,12 +7250,15 @@ const SafeStorage = {
       if (!survActive || !survCurrentWord) return;
 
       // 1. 按空白鍵 (Space) 送出
-      if (e.code === 'Space' || e.key === ' ' || e.keyCode === 32) {
+      if (isSpaceKey) {
         e.preventDefault();
         e.stopPropagation();
 
-        const targetKeys = survCurrentWord.keys || [];
-        if (survInputKeys.length < targetKeys.length) {
+        // 🔒 防刷分鎖：換題過渡期內直接忽略任何空白鍵，絕不可重複得分！
+        if (survTransitioning) return;
+
+        const targetKeys = Array.isArray(survCurrentWord.keys) ? survCurrentWord.keys : [];
+        if (targetKeys.length === 0 || !survWordReadyForSpace || survInputKeys.length !== targetKeys.length) {
           playPokemonCombatSfx('miss');
           const targetEl = document.getElementById('surv-target-char');
           if (targetEl) {
@@ -7190,6 +7267,11 @@ const SafeStorage = {
           }
           return;
         }
+
+        // 🔒 立即鎖定過渡狀態並重置輸入，確保每題嚴格只能送出並計分一次
+        survTransitioning = true;
+        survWordReadyForSpace = false;
+        survInputKeys = [];
 
         // 全碼輸入正確，觸發道館打擊音效與暴擊文字特效
         playPokemonCombatSfx('critical_gym');
@@ -7221,9 +7303,15 @@ const SafeStorage = {
         const promptEl = document.getElementById('surv-space-prompt');
         if (promptEl) promptEl.style.display = 'none';
 
-        setTimeout(loadSurvNextWord, 350);
+        if (survNextWordTimer) clearTimeout(survNextWordTimer);
+        survNextWordTimer = setTimeout(() => {
+          survNextWordTimer = null;
+          if (survActive) loadSurvNextWord();
+        }, 350);
         return;
       }
+
+      if (survTransitioning) return;
 
       // 2. Backspace 退回上一碼
       if (e.code === 'Backspace' || e.key === 'Backspace' || e.keyCode === 8) {
@@ -7253,7 +7341,8 @@ const SafeStorage = {
       e.preventDefault();
       e.stopPropagation();
 
-      const targetKeys = survCurrentWord.keys || [];
+      const targetKeys = Array.isArray(survCurrentWord.keys) ? survCurrentWord.keys : [];
+      if (targetKeys.length === 0) return;
 
       // 若已填滿所有字碼，若玩家「仍繼續敲鍵」，才出現按空白鍵的提示 (問題 3)
       if (survInputKeys.length >= targetKeys.length) {
@@ -7299,7 +7388,14 @@ const SafeStorage = {
     }
 
     function onSurvivalMatchFinish() {
+      if (!survActive) return;
       survActive = false;
+      survTransitioning = false;
+      survWordReadyForSpace = false;
+      if (survNextWordTimer) {
+        clearTimeout(survNextWordTimer);
+        survNextWordTimer = null;
+      }
       if (survComboTimer) clearTimeout(survComboTimer);
       if (survTimeInterval) clearInterval(survTimeInterval);
       window.removeEventListener('keydown', handleSurvKeydown, true);
@@ -7310,18 +7406,24 @@ const SafeStorage = {
         decayMult = P6Mode.getScoreDecayMultiplier('survival', currentStudent.cls, currentStudent.num, isTeacherCheck);
       }
       let finalSurvScore = Math.round(survScore * decayMult);
+      survScore = 0;
 
       if (currentStudent && finalSurvScore > 0) {
-        saveStudentStats(currentStudent.cls, currentStudent.num, finalSurvScore, false, 'survival');
-        sendReliableWebhook({
-          studentClass: currentStudent.cls,
-          studentNum: currentStudent.num,
-          scoreDelta: finalSurvScore,
-          mode: 'survival',
-          correct: survCorrectCount,
-          maxCombo: survMaxCombo,
-          survSeconds: survSeconds
-        });
+        saveStudentStats(
+          currentStudent.cls,
+          currentStudent.num,
+          finalSurvScore,
+          false,
+          'survival',
+          null,
+          survCorrectCount,
+          'w7_hw1',
+          {
+            correct: survCorrectCount,
+            maxCombo: survMaxCombo,
+            survSeconds: survSeconds
+          }
+        );
       }
       if (typeof P6Mode !== 'undefined' && currentStudent) {
         P6Mode.incrementDailyStationPlayCount('survival', currentStudent.cls, currentStudent.num);
@@ -7471,81 +7573,21 @@ const SafeStorage = {
     }
 
     // =========================================================================
-    // ⚡ 教師測試專屬全解鎖引擎 (嚴格僅保留：Ctrl+Alt+P [Mac: Option+Shift+P] 與 連點計分規則橫幅 3 下)
+    // 🔒 教師測試全解鎖快捷鍵已關閉（已停用 Ctrl+Alt+P / Option+Shift+P 與全域呼叫）
     // =========================================================================
-    function toggleTeacherUnlockMode(forceState) {
-      isTeacherMode = (typeof forceState === "boolean") ? forceState : !isTeacherMode;
-      if (typeof window !== "undefined") window.isTeacherMode = isTeacherMode;
-      if (typeof global !== "undefined") global.isTeacherMode = isTeacherMode;
-
-      // 若教師在首頁登入框（尚未選擇學生）直接觸發解鎖，自動以測試身份進入戰鬥主畫面
-      if (isTeacherMode) {
-        const idSec = document.getElementById("identity-section");
-        const batSec = document.getElementById("battle-section");
-        const confirmModal = document.getElementById("modal-confirm");
-        if (confirmModal) confirmModal.style.display = "none";
-        if (!currentStudent) {
-          currentStudent = { cls: "P6A", num: 1, name: "P6A 01號" };
-        }
-        if (batSec && batSec.style.display === "none") {
-          if (idSec) idSec.style.display = "none";
-          batSec.style.display = "block";
-          try { if (typeof loadStudentProfile === "function") loadStudentProfile(); } catch(e) {}
-          try { if (typeof startNewSession === "function" && !currentQuiz) startNewSession(); } catch(e) {}
-        }
-      }
-
-      if (typeof renderModeTabs === "function") {
-        try { renderModeTabs(); } catch(err) { console.error("renderModeTabs err:", err); }
-      }
-      if (typeof initSpeedWeekDropdown === "function") {
-        try { initSpeedWeekDropdown(); } catch(err) {}
-        setTimeout(() => { try { initSpeedWeekDropdown(); } catch(err) {} }, 50);
-      }
-
-      const tip = isTeacherMode
-        ? "🔓【教師測試特權已啟動】全部遊戲鏈條已全數解鎖！可自由進入站 1~6 及手速賽全部週次"
-        : "🔒【教師測試特權已關閉】已恢復學生正常每日階梯解鎖鏈條";
-      if (typeof showPassToast === "function") {
-        showPassToast(tip);
-      }
-      return isTeacherMode;
+    function toggleTeacherUnlockMode() {
+      isTeacherMode = false;
+      if (typeof window !== "undefined") window.isTeacherMode = false;
+      if (typeof global !== "undefined") global.isTeacherMode = false;
+      return false;
     }
 
     if (typeof window !== "undefined") {
-      window.toggleTeacherUnlockMode = toggleTeacherUnlockMode;
       window.renderModeTabs = renderModeTabs;
       window.setGameMode = setGameMode;
     }
     if (typeof global !== "undefined") {
-      global.toggleTeacherUnlockMode = toggleTeacherUnlockMode;
       global.renderModeTabs = renderModeTabs;
       global.setGameMode = setGameMode;
-    }
-
-    if (typeof window !== "undefined" && !window.__p6TeacherShortcutBound) {
-      window.__p6TeacherShortcutBound = true;
-      // 方式一（原方式二）：僅限 Ctrl + Alt + P (Windows) 或 Option + Shift + P (Mac)
-      window.addEventListener("keydown", function(e) {
-        if (e.repeat) return;
-        const code = e.code || "";
-        const key = e.key || "";
-        const kc = e.keyCode || e.which || 0;
-        const isPKey = (
-          code === "KeyP" ||
-          kc === 80 ||
-          key === "p" || key === "P" || key === "∏" || key === "π" || key === "心"
-        );
-        const isCtrlAlt = (e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey);
-        const isOptShift = (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey);
-        if (isPKey && (isCtrlAlt || isOptShift)) {
-          if (e.preventDefault) e.preventDefault();
-          if (e.stopPropagation) e.stopPropagation();
-          if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-          toggleTeacherUnlockMode();
-        }
-      }, true);
-
-      // 🛡️ 已移除點擊「計分規則」橫幅 3 下觸發教師特權之機制，杜絕學生誤觸顯示【教師測試特權已啟動】
     }
 
