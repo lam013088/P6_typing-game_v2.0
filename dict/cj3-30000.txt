@@ -11543,7 +11543,7 @@ mghjd  珠
 mghje  瑖
 mghlb  瑀
 mghlc  瓆
-mghlg  班
+mgilg  班
 mghn   玑
 mghnb  珮
 mghnn  珟
